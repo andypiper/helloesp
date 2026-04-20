@@ -1338,6 +1338,14 @@ export class EspRelay {
       }
     }
 
+    // Defense-in-depth: block admin and internal endpoints before they reach the ESP.
+    // The ESP also checks CF-Connecting-IP, but filtering here prevents any relay exposure
+    // if that header check were ever weakened or misconfigured.
+    const rp = url.pathname;
+    if (rp.startsWith('/admin') || rp === '/_upload' || rp === '/_ota') {
+      return new Response('Not Found', { status: 404, headers: { 'Content-Type': 'text/plain', ...SEC_HEADERS } });
+    }
+
     const id = ++this.requestId;
 
     // request.cf.country is the canonical source inside a Worker; the CF-IPCountry HTTP header

@@ -61,7 +61,7 @@ int wsReconnectFails = 0;
 // Admin auth bruteforce lockout (per-IP)
 #define AUTH_MAX_FAILS     5
 #define AUTH_LOCKOUT_MS    600000UL   // 10 min
-#define AUTH_TRACK_SIZE    8
+#define AUTH_TRACK_SIZE    16
 
 // minimal WebSocket frame helpers
 void wsSendText(WiFiClientSecure& client, const String& msg) {
@@ -92,7 +92,10 @@ void wsSendText(WiFiClientSecure& client, const String& msg) {
     // Check each write: a short write would desync framing (next frame starts mid-header and
     // the Worker would disconnect anyway). Detect here and flip wsConnected so the reconnect
     // path runs cleanly instead of letting the next send produce corrupt frames.
-    uint8_t mask[4] = { 0x12, 0x34, 0x56, 0x78 };
+    // RFC 6455 §5.3 requires a fresh random mask per frame.
+    uint32_t randMask = esp_random();
+    uint8_t mask[4] = { (uint8_t)randMask, (uint8_t)(randMask >> 8),
+                        (uint8_t)(randMask >> 16), (uint8_t)(randMask >> 24) };
     if ((int)client.write(header, headerLen) != headerLen) { wsConnected = false; return; }
     if ((int)client.write(mask, 4) != 4)                   { wsConnected = false; return; }
 
@@ -125,6 +128,14 @@ String wsRead(WiFiClientSecure& client) {
         for (int i = 0; i < 4; i++) client.read();
         len = ((size_t)client.read() << 24) | ((size_t)client.read() << 16) |
               ((size_t)client.read() << 8) | client.read();
+    }
+
+    // Guard against a malformed/malicious frame claiming a huge payload that would
+    // exhaust the ESP32 heap (only ~520 KB total). Worker POST bodies are capped at 8 KB
+    // and control/event messages are small; 64 KB is a generous ceiling.
+    if (len > 65536) {
+        wsConnected = false;
+        return "";
     }
 
     uint8_t mask[4] = {0};
@@ -762,8 +773,11 @@ bool isRateLimited(IPAddress ip) {
         rateLimits[rateLimitCount].ip = ip;
         rateLimits[rateLimitCount].time = now;
         rateLimitCount++;
+        return false;
     }
-    return false;
+    // Table is full: deny rather than silently allow. Without this, any IP not already
+    // tracked would bypass the 1-hour limit once 50 unique IPs have active entries.
+    return true;
 }
 
 // country tracking
